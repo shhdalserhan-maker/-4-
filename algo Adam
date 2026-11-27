@@ -1,0 +1,155 @@
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import (
+    accuracy_score,
+    precision_score,
+    recall_score,
+    f1_score,
+    confusion_matrix,
+    ConfusionMatrixDisplay,
+)
+
+# 1. تحميل الداتا وتحديد العمود الهدف تلقائياً
+df = pd.read_csv("/kaggle/input/datasets/shahadalserhan/shatha-alserhan/diabetes_prediction_dataset.csv")
+df = df.drop_duplicates().dropna(how="all").reset_index(drop=True)
+
+target_candidates = [
+    c for c in df.columns
+    if c.strip().lower() in {"diabetes", "target", "label", "class", "outcome"}
+]
+target_col = target_candidates[0] if target_candidates else df.columns[-1]
+
+X_df = df.drop(columns=[target_col]).copy()
+y_raw = df[target_col].copy()
+
+if y_raw.dtype == "object" or str(y_raw.dtype).startswith("category"):
+    y_codes, _ = pd.factorize(y_raw)
+    y_bin = y_codes
+else:
+    uniq = np.sort(y_raw.dropna().unique())
+    y_bin = (y_raw.to_numpy() == uniq[-1]).astype(int)
+
+num_cols = X_df.select_dtypes(include=[np.number]).columns.tolist()
+cat_cols = [c for c in X_df.columns if c not in num_cols]
+
+for c in num_cols:
+    X_df[c] = X_df[c].fillna(X_df[c].median())
+
+if cat_cols:
+    for c in cat_cols:
+        X_df[c] = X_df[c].fillna("missing").astype(str)
+    X_proc = pd.get_dummies(X_df, columns=cat_cols, drop_first=False)
+else:
+    X_proc = X_df
+
+X = X_proc.to_numpy(dtype=np.float64)
+y_svm = np.where(y_bin == 1, 1.0, -1.0)
+
+# 2. تقسيم الداتا وتوحيد القياس
+X_train, X_test, y_train_01, y_test_01, y_train_svm, y_test_svm = train_test_split(
+    X, y_bin, y_svm, test_size=0.2, random_state=42, stratify=y_bin
+)
+
+scaler = StandardScaler()
+X_train = scaler.fit_transform(X_train)
+X_test = scaler.transform(X_test)
+
+# 3. تدريب Linear SVM باستخدام Adam with Momentum
+def compute_hinge_loss(X_mat, y_vec, w, b, lam):
+    margins = y_vec * (X_mat @ w + b)
+    hinge = np.maximum(0.0, 1.0 - margins)
+    return float(np.mean(hinge) + 0.5 * lam * np.sum(w ** 2))
+
+def train_svm_adam_momentum(
+    X_mat, y_vec, lr=0.01, lam=0.01, batch_size=128,
+    epochs=100, momentum=0.9, beta2=0.999, eps=1e-8, seed=42
+):
+    rng = np.random.default_rng(seed)
+    n_samples, n_features = X_mat.shape
+
+    w = rng.normal(loc=0.0, scale=0.01, size=n_features)
+    b = 0.0
+
+    mw = np.zeros_like(w)
+    vw = np.zeros_like(w)
+    mb = 0.0
+    vb = 0.0
+
+    losses = []
+    t = 0
+
+    for _ in range(epochs):
+        perm = rng.permutation(n_samples)
+        X_shuf = X_mat[perm]
+        y_shuf = y_vec[perm]
+
+        for start in range(0, n_samples, batch_size):
+            end = start + batch_size
+            xb = X_shuf[start:end]
+            yb = y_shuf[start:end]
+            m_b = len(yb)
+
+            margins = yb * (xb @ w + b)
+            active = margins < 1.0
+
+            if np.any(active):
+                x_act = xb[active]
+                y_act = yb[active]
+                dw = lam * w - (x_act.T @ y_act) / m_b
+                db = -(np.sum(y_act)) / m_b
+            else:
+                dw = lam * w
+                db = 0.0
+
+            t += 1
+            mw = momentum * mw + (1.0 - momentum) * dw
+            vw = beta2 * vw + (1.0 - beta2) * (dw ** 2)
+            mw_hat = mw / (1.0 - momentum ** t)
+            vw_hat = vw / (1.0 - beta2 ** t)
+
+            mb = momentum * mb + (1.0 - momentum) * db
+            vb = beta2 * vb + (1.0 - beta2) * (db ** 2)
+            mb_hat = mb / (1.0 - momentum ** t)
+            vb_hat = vb / (1.0 - beta2 ** t)
+
+            w -= lr * mw_hat / (np.sqrt(vw_hat) + eps)
+            b -= lr * mb_hat / (np.sqrt(vb_hat) + eps)
+
+        losses.append(compute_hinge_loss(X_mat, y_vec, w, b, lam))
+
+    return w, b, losses
+
+w, b, train_losses = train_svm_adam_momentum(
+    X_train, y_train_svm, lr=0.01, lam=0.01, batch_size=128, epochs=100, momentum=0.9
+)
+
+# 4. التقييم
+scores_test = X_test @ w + b
+y_pred_svm = np.where(scores_test >= 0.0, 1.0, -1.0)
+y_pred_01 = (y_pred_svm == 1.0).astype(int)
+
+print(f"Optimizer     : Adam with Momentum")
+print(f"Target column : {target_col}")
+print(f"Final Loss    : {train_losses[-1]:.4f}")
+print(f"Accuracy      : {accuracy_score(y_test_01, y_pred_01):.4f}")
+print(f"Precision     : {precision_score(y_test_01, y_pred_01, zero_division=0):.4f}")
+print(f"Recall        : {recall_score(y_test_01, y_pred_01, zero_division=0):.4f}")
+print(f"F1-score      : {f1_score(y_test_01, y_pred_01, zero_division=0):.4f}")
+
+# 5. الرسومات
+fig, axes = plt.subplots(1, 2, figsize=(12, 4.5))
+axes[0].plot(range(1, len(train_losses) + 1), train_losses, color="tab:green", linewidth=2)
+axes[0].set_title("Training Loss Curve (SVM - Adam with Momentum)")
+axes[0].set_xlabel("Epoch")
+axes[0].set_ylabel("Hinge Loss + L2")
+axes[0].grid(True, alpha=0.3)
+
+cm = confusion_matrix(y_test_01, y_pred_01)
+ConfusionMatrixDisplay(confusion_matrix=cm).plot(ax=axes[1], cmap="Greens", colorbar=False)
+axes[1].set_title("Confusion Matrix (Adam with Momentum)")
+plt.tight_layout()
+plt.show()
